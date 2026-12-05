@@ -8,7 +8,7 @@ $src = Join-Path $Session 'mcp\mcp-tools.jsonl'
 $out = Join-Path $Session 'run-live.log'
 $testTools = 'run_pytest','run_task_acceptance','run_quality_gates','collect_tests','check_python_syntax'
 $byId = @{}; $files = @{}; $runs = [ordered]@{}; $done = @{}
-$t0 = $null; $n = 0; $edits = 0; $blocked = 0; $totalChars = 0; $lastCallId = ''
+$t0 = $null; $lastTs = $null; $n = 0; $edits = 0; $blocked = 0; $totalChars = 0; $lastCallId = ''
 
 function Write-Both([string]$text, [string]$color) {
   if ($Summary) { return }
@@ -150,6 +150,15 @@ function Handle([string]$raw) {
 
   $ts = [datetime]$e.timestamp
   if (-not $script:t0) { $script:t0 = $ts }
+  $el = $ts - $script:t0
+  $elapsed = '{0:00}:{1:00}' -f [int][Math]::Floor($el.TotalMinutes), $el.Seconds
+
+  $gap = if ($script:lastTs) { [int][Math]::Round(($ts - $script:lastTs).TotalSeconds) } else { 0 }
+  $script:lastTs = $ts
+  if ($gap -ge 10) {
+    Write-Both ("         ... LLM-Pause: ${gap}s") 'DarkGray'
+  }
+
   $script:n++
   $st = [string]$e.result.status
   if ($st -eq 'blocked') { $script:blocked++ }
@@ -162,14 +171,21 @@ function Handle([string]$raw) {
 
   $dur = if ($e.PSObject.Properties['duration_seconds']) { '{0,5:N1}s' -f [double]$e.duration_seconds } else { '     ' }
   $extra = ''
-  if ($e.tool -in 'create_file','edit_file' -and $st -eq 'passed' -and $e.result.PSObject.Properties['diff']) {
+  if ($e.result.PSObject.Properties['unchanged'] -and $e.result.unchanged) {
+    $extra = ' [unchanged/guard]'
+  } elseif ($e.tool -in 'create_file','edit_file' -and $st -eq 'passed' -and $e.result.PSObject.Properties['diff']) {
     $extra = Get-DiffDelta ([string]$e.result.diff)
   } elseif ($e.tool -eq 'read_file' -and $st -eq 'passed' -and $e.result.PSObject.Properties['total_lines']) {
     $extra = " / $($e.result.total_lines)L"
+  } elseif ($e.tool -eq 'session_log' -and $st -eq 'passed' -and $e.result.PSObject.Properties['total_lines']) {
+    $extra = " ($($e.result.total_lines)L)"
   } elseif ($e.tool -eq 'search_text' -and $st -eq 'passed' -and $e.result.PSObject.Properties['matches']) {
     $extra = " -> $(@($e.result.matches).Count) Treffer"
   } elseif ($e.tool -eq 'check_workspace_changes' -and $e.result.PSObject.Properties['changes']) {
-    $extra = " ($(@($e.result.changes).Count) Dateien, scope=$($e.result.scope_passed))"
+    $miss = if ($e.result.PSObject.Properties['missing_modules'] -and @($e.result.missing_modules).Count) {
+      ", missing=$(@($e.result.missing_modules).Count)"
+    } else { '' }
+    $extra = " ($(@($e.result.changes).Count) Dateien, scope=$($e.result.scope_passed)$miss)"
   } elseif ($e.tool -eq 'check_python_syntax' -and $e.result.PSObject.Properties['checked_files']) {
     $extra = " ($($e.result.checked_files) Dateien, $(@($e.result.errors).Count) Fehler)"
   } elseif ($e.tool -in 'run_pytest','run_task_acceptance','collect_tests' -and $e.result.PSObject.Properties['test_summary']) {
@@ -177,14 +193,17 @@ function Handle([string]$raw) {
     $extra = " [col=$($s.collected) pass=$($s.passed) fail=$($s.failed_test_bodies) err=$($s.collection_errors + $s.setup_errors)]"
   } elseif ($e.tool -eq 'run_quality_gates' -and $e.result.PSObject.Properties['source_file_count']) {
     $rad = $e.result.results.radon
-    $radTxt = if ($rad -and $rad.average_rank) { " radon=$($rad.average_rank)($($rad.average_complexity))" } else { '' }
+    $radTxt = if ($rad -and $rad.average_rank) {
+      $avg = '{0:N2}' -f [double]$rad.average_complexity
+      " radon=$($rad.average_rank)($avg)"
+    } else { '' }
     $extra = " [$($e.result.source_file_count) Dateien$radTxt]"
   }
 
   $r = [string]$e.result.reason
   $reason = if ($r -and $st -ne 'passed') { ' | ' + $r.Substring(0, [Math]::Min(110, $r.Length)) } else { '' }
 
-  $line = '{0:HH:mm:ss} +{1:mm\:ss} {2} #{3,-3} {4,-22} {5,-7} {6}{7}{8}' -f $ts, ($ts - $script:t0), $dur, $script:n, $e.tool, $st, $argText, $extra, $reason
+  $line = '{0:HH:mm:ss} +{1} {2} #{3,-3} {4,-22} {5,-7} {6}{7}{8}' -f $ts, $elapsed, $dur, $script:n, $e.tool, $st, $argText, $extra, $reason
   $color = switch ($st) { 'passed' { 'Green' } 'blocked' { 'Yellow' } default { 'Red' } }
   Write-Both $line $color
 
@@ -207,7 +226,7 @@ function Handle([string]$raw) {
 }
 
 if ($Summary) {
-  Get-Content $src | ForEach-Object { Handle $_ }
+  Get-Content -LiteralPath $src | ForEach-Object { Handle $_ }
   foreach ($t in 'read_file','create_file','edit_file') {
     "`n== $t ($(if ($files.ContainsKey($t)) { $files[$t].Count } else { 0 }) verschiedene Dateien) =="
     if ($files.ContainsKey($t)) { $files[$t].GetEnumerator() | Sort-Object Name | ForEach-Object { '{0,3}x  {1}' -f $_.Value, $_.Name } }
@@ -219,5 +238,11 @@ if ($Summary) {
   return
 }
 
-"== Watching $src" | Tee-Object -FilePath $out
-Get-Content $src -Wait -Tail 100000 | ForEach-Object { Handle $_ }
+while (-not (Test-Path -LiteralPath $src)) {
+  Write-Host "Warte auf $src ..." -ForegroundColor DarkGray
+  Start-Sleep -Seconds 2
+}
+
+$existing = @(Get-Content -LiteralPath $src).Count
+"== Watching $src ($existing Zeilen vorhanden)" | Tee-Object -FilePath $out
+Get-Content -LiteralPath $src -Wait | ForEach-Object { Handle $_ }
