@@ -70,7 +70,8 @@ TRASH_DIR = LOG_DIR / "trash"
 TEST_IMPORT_RE = re.compile(r"^\s*from\s+dart_score_app((?:\.\w+)+)\s+import", re.M)
 LAST_ACCEPTANCE: dict[str, Any] = {"snapshot": None, "status": None}
 LAST_GATES: dict[str, Any] = {"snapshot": None, "status": None}
-LAST_CALL_BY_SIG: dict[str, str] = {}
+LAST_CALL_SNAPSHOT: str | None = None
+SEEN_CALLS_ON_SNAPSHOT: set[str] = set()
 PLACEHOLDER_RE = re.compile(r"\.\.\.\s*(?:existing|rest of|remaining|unchanged)\s+code\s*\.\.\.", re.I)
 
 INITIAL_FILES = {p.relative_to(REPO_DIR).as_posix() for p in SOURCE_DIR.rglob("*.py")} if SOURCE_DIR.exists() else set()
@@ -358,15 +359,23 @@ def logged_tool(func):
         _write_log({**common, "event": "started", "arguments": dict(bound.arguments)})
         try:
             with RUN_LOCK:
+                global LAST_CALL_SNAPSHOT
                 snap_before = _snapshot()
+                if snap_before != LAST_CALL_SNAPSHOT:
+                    SEEN_CALLS_ON_SNAPSHOT.clear()
+                    LAST_CALL_SNAPSHOT = snap_before
                 call_sig = json.dumps({"tool": func.__name__, "args": dict(bound.arguments)}, sort_keys=True, default=str)
-                if LAST_CALL_BY_SIG.get(call_sig) == snap_before:
+                if call_sig in SEEN_CALLS_ON_SNAPSHOT:
                     raise PolicyError(
                         f"DUPLICATE_CALL_BLOCKED: '{func.__name__}' was already called with identical arguments on the unchanged workspace. "
                         "Change your arguments, edit a file (e.g. with mode='replace_lines'), or move on."
                     )
-                LAST_CALL_BY_SIG[call_sig] = snap_before
+                SEEN_CALLS_ON_SNAPSHOT.add(call_sig)
                 result = func(*args, **kwargs)
+                snap_after = _snapshot()
+                if snap_after != snap_before:
+                    SEEN_CALLS_ON_SNAPSHOT.clear()
+                    LAST_CALL_SNAPSHOT = snap_after
         except EnvironmentBlocked as exc:
             result = _result("blocked", failure_domain="environment", reason=str(exc))
         except PolicyError as exc:
