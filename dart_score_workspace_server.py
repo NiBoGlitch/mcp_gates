@@ -71,7 +71,9 @@ TEST_IMPORT_RE = re.compile(r"^\s*from\s+dart_score_app((?:\.\w+)+)\s+import", r
 LAST_ACCEPTANCE: dict[str, Any] = {"snapshot": None, "status": None}
 LAST_GATES: dict[str, Any] = {"snapshot": None, "status": None}
 LAST_CALL_SNAPSHOT: str | None = None
-SEEN_CALLS_ON_SNAPSHOT: set[str] = set()
+SEEN_CALL_COUNTS: dict[str, int] = {}
+CONSECUTIVE_DUP_BLOCKS: int = 0
+MAX_IDENTICAL_CALLS_PER_SNAPSHOT: int = 2
 PLACEHOLDER_RE = re.compile(r"\.\.\.\s*(?:existing|rest of|remaining|unchanged)\s+code\s*\.\.\.", re.I)
 
 INITIAL_FILES = {p.relative_to(REPO_DIR).as_posix() for p in SOURCE_DIR.rglob("*.py")} if SOURCE_DIR.exists() else set()
@@ -359,23 +361,33 @@ def logged_tool(func):
         _write_log({**common, "event": "started", "arguments": dict(bound.arguments)})
         try:
             with RUN_LOCK:
-                global LAST_CALL_SNAPSHOT
+                global LAST_CALL_SNAPSHOT, CONSECUTIVE_DUP_BLOCKS
                 snap_before = _snapshot()
                 if snap_before != LAST_CALL_SNAPSHOT:
-                    SEEN_CALLS_ON_SNAPSHOT.clear()
+                    SEEN_CALL_COUNTS.clear()
                     LAST_CALL_SNAPSHOT = snap_before
+                    CONSECUTIVE_DUP_BLOCKS = 0
                 call_sig = json.dumps({"tool": func.__name__, "args": dict(bound.arguments)}, sort_keys=True, default=str)
-                if call_sig in SEEN_CALLS_ON_SNAPSHOT:
+                seen_n = SEEN_CALL_COUNTS.get(call_sig, 0)
+                if seen_n >= MAX_IDENTICAL_CALLS_PER_SNAPSHOT:
+                    CONSECUTIVE_DUP_BLOCKS += 1
+                    if CONSECUTIVE_DUP_BLOCKS >= 5:
+                        raise PolicyError(
+                            "LOOP_ABORT: 5+ consecutive duplicate calls blocked on unchanged workspace. "
+                            "STOP calling read/diff/check tools immediately — call edit_file now or end the session with your final answer."
+                        )
                     raise PolicyError(
-                        f"DUPLICATE_CALL_BLOCKED: '{func.__name__}' was already called with identical arguments on the unchanged workspace. "
-                        "Change your arguments, edit a file (e.g. with mode='replace_lines'), or move on."
+                        f"DUPLICATE_CALL_BLOCKED: '{func.__name__}' was already called {seen_n}x with identical arguments on the unchanged workspace. "
+                        "Change your arguments, call edit_file (e.g. mode='replace_lines'), or move on."
                     )
-                SEEN_CALLS_ON_SNAPSHOT.add(call_sig)
+                SEEN_CALL_COUNTS[call_sig] = seen_n + 1
+                CONSECUTIVE_DUP_BLOCKS = 0
                 result = func(*args, **kwargs)
                 snap_after = _snapshot()
                 if snap_after != snap_before:
-                    SEEN_CALLS_ON_SNAPSHOT.clear()
+                    SEEN_CALL_COUNTS.clear()
                     LAST_CALL_SNAPSHOT = snap_after
+                    CONSECUTIVE_DUP_BLOCKS = 0
         except EnvironmentBlocked as exc:
             result = _result("blocked", failure_domain="environment", reason=str(exc))
         except PolicyError as exc:
