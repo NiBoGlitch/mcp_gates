@@ -70,6 +70,8 @@ TRASH_DIR = LOG_DIR / "trash"
 TEST_IMPORT_RE = re.compile(r"^\s*from\s+dart_score_app((?:\.\w+)+)\s+import", re.M)
 LAST_ACCEPTANCE: dict[str, Any] = {"snapshot": None, "status": None}
 LAST_GATES: dict[str, Any] = {"snapshot": None, "status": None}
+LAST_CALL_BY_SIG: dict[str, str] = {}
+PLACEHOLDER_RE = re.compile(r"\.\.\.\s*(?:existing|rest of|remaining|unchanged)\s+code\s*\.\.\.", re.I)
 
 INITIAL_FILES = {p.relative_to(REPO_DIR).as_posix() for p in SOURCE_DIR.rglob("*.py")} if SOURCE_DIR.exists() else set()
 
@@ -356,6 +358,14 @@ def logged_tool(func):
         _write_log({**common, "event": "started", "arguments": dict(bound.arguments)})
         try:
             with RUN_LOCK:
+                snap_before = _snapshot()
+                call_sig = json.dumps({"tool": func.__name__, "args": dict(bound.arguments)}, sort_keys=True, default=str)
+                if LAST_CALL_BY_SIG.get(call_sig) == snap_before:
+                    raise PolicyError(
+                        f"DUPLICATE_CALL_BLOCKED: '{func.__name__}' was already called with identical arguments on the unchanged workspace. "
+                        "Change your arguments, edit a file (e.g. with mode='replace_lines'), or move on."
+                    )
+                LAST_CALL_BY_SIG[call_sig] = snap_before
                 result = func(*args, **kwargs)
         except EnvironmentBlocked as exc:
             result = _result("blocked", failure_domain="environment", reason=str(exc))
@@ -710,26 +720,39 @@ def create_file(path: str, content: str) -> dict[str, Any]:
 def edit_file(
     path: str,
     expected_sha256: str,
-    mode: Literal["replace_exact", "replace_all", "write_full"],
+    mode: Literal["replace_exact", "replace_all", "replace_lines", "write_full"],
     new_text: str,
     old_text: str = "",
+    start_line: int | None = None,
+    end_line: int | None = None,
 ) -> dict[str, Any]:
-    """Edit an existing file under src/dart_score_app/. Pass expected_sha256 from read_file or the previous edit_file/create_file new_hash. Use mode='replace_exact' (old_text must match once) or 'replace_all'; bundle related edits per file. mode='write_full' works ONLY on empty files."""
+    """Edit an existing file under src/dart_score_app/. Pass expected_sha256 from read_file or the previous edit_file/create_file new_hash. Use mode='replace_exact' (small exact snippet), 'replace_all', or 'replace_lines' (1-based inclusive start_line/end_line from read_file — preferred for replacing larger blocks or whole stubs). mode='write_full' works ONLY on empty files."""
     p = _path(path, True)
     old, digest = _read(p)
     if digest != expected_sha256:
         raise PolicyError("FILE_VERSION_CONFLICT: call read_file again to get the current content and sha256.")
+    if PLACEHOLDER_RE.search(new_text):
+        raise PolicyError("PLACEHOLDER_BLOCKED: do not write ellipsis placeholders like '... existing code ...'. Provide complete code.")
     if mode == "write_full":
         if old.strip():
             raise PolicyError(
-                "WRITE_FULL_BLOCKED: file already has content. Use mode='replace_exact' or 'replace_all' instead."
+                "WRITE_FULL_BLOCKED: file already has content. Use mode='replace_lines' (with start_line/end_line) or 'replace_exact' instead."
             )
         new = new_text
+    elif mode == "replace_lines":
+        lines = old.splitlines(keepends=True)
+        total = len(lines)
+        if start_line is None or end_line is None or start_line < 1 or end_line < start_line or end_line > max(total, 1):
+            raise PolicyError(f"INVALID_LINE_RANGE: file has {total} lines; provide 1 <= start_line <= end_line <= {max(total, 1)}.")
+        replacement = new_text
+        if replacement and not replacement.endswith("\n") and end_line < total:
+            replacement += "\n"
+        new = "".join(lines[: start_line - 1]) + replacement + "".join(lines[end_line:]) if total else replacement
     else:
         if not old_text or old_text not in old:
-            raise PolicyError("Exact old_text not found. Call read_file to inspect the current file.")
+            raise PolicyError("Exact old_text not found. Use mode='replace_lines' with start_line/end_line from read_file instead of copying large blocks.")
         if mode == "replace_exact" and old.count(old_text) != 1:
-            raise PolicyError("old_text is not unique. Include more surrounding lines in old_text.")
+            raise PolicyError("old_text is not unique. Include more surrounding lines or use mode='replace_lines'.")
         new = old.replace(old_text, new_text, 1 if mode == "replace_exact" else -1)
     if new == old:
         raise PolicyError("NO_OP_EDIT: edit produced no changes. Provide different new_text or move on.")

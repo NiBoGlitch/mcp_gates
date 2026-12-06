@@ -1,14 +1,15 @@
 param(
   [string]$Session = (Get-ChildItem C:\Users\nilsb\Desktop\BA\session_logs -Directory |
       Sort-Object LastWriteTime | Select-Object -Last 1).FullName,
-  [switch]$Summary
+  [switch]$Summary,
+  [string]$SlotsUrl = 'http://127.0.0.1:8001/slots'
 )
 
 $src = Join-Path $Session 'mcp\mcp-tools.jsonl'
 $out = Join-Path $Session 'run-live.log'
 $testTools = 'run_pytest','run_task_acceptance','run_quality_gates','collect_tests','check_python_syntax'
 $byId = @{}; $files = @{}; $runs = [ordered]@{}; $done = @{}
-$t0 = $null; $lastTs = $null; $n = 0; $edits = 0; $blocked = 0; $totalChars = 0; $lastCallId = ''
+$t0 = $null; $lastTs = $null; $n = 0; $edits = 0; $blocked = 0; $totalChars = 0; $lastCallId = ''; $lastCtx = -1; $lastCtxMax = 0
 
 function Write-Both([string]$text, [string]$color) {
   if ($Summary) { return }
@@ -27,6 +28,29 @@ function Get-Strings($o) {
 function Format-K([int]$chars) {
   if ($chars -ge 1000) { return ('{0:N1}k' -f ($chars / 1000.0)) }
   return "$chars"
+}
+
+function Get-CtxTag([datetime]$eventTs) {
+  if ($Summary -or -not $SlotsUrl) { return '' }
+  if ([Math]::Abs(((Get-Date) - $eventTs).TotalSeconds) -gt 15) { return '' }
+  try {
+    $s = (Invoke-RestMethod -Uri $SlotsUrl -TimeoutSec 1)[0]
+    if ($s -and $s.n_ctx -gt 0) {
+      $dec  = if ($s.next_token -and $s.next_token.Count -gt 0) { [int]$s.next_token[0].n_decoded } else { 0 }
+      $used = [int]$s.n_prompt_tokens + $dec
+      $pct  = [int][Math]::Round(100.0 * $used / [double]$s.n_ctx)
+      $delta = ''
+      if ($script:lastCtx -ge 0) {
+        $d = $used - $script:lastCtx
+        if ($d -gt 0) { $delta = " +$(Format-K $d)" }
+        elseif ($d -lt 0) { $delta = " -$(Format-K ([Math]::Abs($d)))" }
+      }
+      $script:lastCtx = $used
+      $script:lastCtxMax = [int]$s.n_ctx
+      return " [ctx=$(Format-K $used)$delta ($pct%)]"
+    }
+  } catch {}
+  return ''
 }
 
 function Get-ArgSummary([string]$tool, $a) {
@@ -136,7 +160,7 @@ function Handle([string]$raw) {
       $script:totalChars += $ch
       $tokEst = [int][Math]::Round($script:totalChars / 4.0)
       if ($ch -ge 4000) {
-        Write-Both ("    ~ output: $(Format-K $ch) chars (gross!) | Tool-Summe: $(Format-K $script:totalChars) chars (~$(Format-K $tokEst) tok)") 'DarkYellow'
+        Write-Both ("    ! grosser Tool-Output: $(Format-K $ch) chars") 'DarkYellow'
       }
     }
     return
@@ -203,7 +227,8 @@ function Handle([string]$raw) {
   $r = [string]$e.result.reason
   $reason = if ($r -and $st -ne 'passed') { ' | ' + $r.Substring(0, [Math]::Min(110, $r.Length)) } else { '' }
 
-  $line = '{0:HH:mm:ss} +{1} {2} #{3,-3} {4,-22} {5,-7} {6}{7}{8}' -f $ts, $elapsed, $dur, $script:n, $e.tool, $st, $argText, $extra, $reason
+  $ctxTag = Get-CtxTag $ts
+  $line = '{0:HH:mm:ss} +{1} {2} #{3,-3} {4,-22} {5,-7} {6}{7}{8}{9}' -f $ts, $elapsed, $dur, $script:n, $e.tool, $st, $argText, $extra, $ctxTag, $reason
   $color = switch ($st) { 'passed' { 'Green' } 'blocked' { 'Yellow' } default { 'Red' } }
   Write-Both $line $color
 
@@ -221,7 +246,8 @@ function Handle([string]$raw) {
   if ($e.tool -in 'run_task_acceptance','run_quality_gates') {
     $cnt = { param($t) if ($files.ContainsKey($t)) { $files[$t].Count } else { 0 } }
     $tokEst = [int][Math]::Round($script:totalChars / 4.0)
-    Write-Both ("--- Summe: $n Calls, $edits Writes, $blocked blocked | Dateien: read=$(& $cnt 'read_file') create=$(& $cnt 'create_file') edit=$(& $cnt 'edit_file') | Tool-Output: $(Format-K $script:totalChars) ch (~$(Format-K $tokEst) tok)") 'Cyan'
+    $ctxSum = if ($script:lastCtx -ge 0 -and $script:lastCtxMax -gt 0) { " | Ctx: $(Format-K $script:lastCtx)/$(Format-K $script:lastCtxMax) ($([int][Math]::Round(100.0 * $script:lastCtx / [double]$script:lastCtxMax))%)" } else { '' }
+    Write-Both ("--- Summe: $n Calls, $edits Writes, $blocked blocked | Dateien: read=$(& $cnt 'read_file') create=$(& $cnt 'create_file') edit=$(& $cnt 'edit_file') | Tool-Output: $(Format-K $script:totalChars) ch$ctxSum") 'Cyan'
   }
 }
 
