@@ -378,7 +378,7 @@ def logged_tool(func):
                         )
                     raise PolicyError(
                         f"DUPLICATE_CALL_BLOCKED: '{func.__name__}' was already called {seen_n}x with identical arguments on the unchanged workspace. "
-                        "Change your arguments, call edit_file (e.g. mode='replace_lines'), or move on."
+                        "Change your arguments, call edit_file (e.g. mode='replace_lines' or 'write_full'), or move on."
                     )
                 SEEN_CALL_COUNTS[call_sig] = seen_n + 1
                 CONSECUTIVE_DUP_BLOCKS = 0
@@ -747,7 +747,7 @@ def edit_file(
     start_line: int | None = None,
     end_line: int | None = None,
 ) -> dict[str, Any]:
-    """Edit an existing file under src/dart_score_app/. Pass expected_sha256 from read_file or the previous edit_file/create_file new_hash. Use mode='replace_exact' (small exact snippet), 'replace_all', or 'replace_lines' (1-based inclusive start_line/end_line from read_file — preferred for replacing larger blocks or whole stubs). mode='write_full' works ONLY on empty files."""
+    """Edit an existing file under src/dart_score_app/. Pass expected_sha256 from read_file or the previous edit_file/create_file new_hash. Modes: 'replace_exact' (small exact snippet), 'replace_all', 'replace_lines' (1-based inclusive start_line/end_line from read_file), or 'write_full' (complete file rewrite without placeholders). Python files are syntax-checked before saving; invalid syntax is rejected without modifying the file."""
     p = _path(path, True)
     old, digest = _read(p)
     if digest != expected_sha256:
@@ -755,10 +755,8 @@ def edit_file(
     if PLACEHOLDER_RE.search(new_text):
         raise PolicyError("PLACEHOLDER_BLOCKED: do not write ellipsis placeholders like '... existing code ...'. Provide complete code.")
     if mode == "write_full":
-        if old.strip():
-            raise PolicyError(
-                "WRITE_FULL_BLOCKED: file already has content. Use mode='replace_lines' (with start_line/end_line) or 'replace_exact' instead."
-            )
+        if not new_text.strip():
+            raise PolicyError("EMPTY_WRITE_BLOCKED: write_full requires complete non-empty file content.")
         new = new_text
     elif mode == "replace_lines":
         lines = old.splitlines(keepends=True)
@@ -771,12 +769,20 @@ def edit_file(
         new = "".join(lines[: start_line - 1]) + replacement + "".join(lines[end_line:]) if total else replacement
     else:
         if not old_text or old_text not in old:
-            raise PolicyError("Exact old_text not found. Use mode='replace_lines' with start_line/end_line from read_file instead of copying large blocks.")
+            raise PolicyError("Exact old_text not found. Use mode='replace_lines' (with start_line/end_line) or mode='write_full' instead.")
         if mode == "replace_exact" and old.count(old_text) != 1:
             raise PolicyError("old_text is not unique. Include more surrounding lines or use mode='replace_lines'.")
         new = old.replace(old_text, new_text, 1 if mode == "replace_exact" else -1)
     if new == old:
         raise PolicyError("NO_OP_EDIT: edit produced no changes. Provide different new_text or move on.")
+    if p.suffix in {".py", ".pyi"}:
+        try:
+            ast.parse(new, filename=path)
+        except SyntaxError as exc:
+            raise PolicyError(
+                f"SYNTAX_ERROR_BLOCKED: {exc.__class__.__name__} at line {exc.lineno}: {exc.msg}. "
+                "File was NOT modified. Fix indentation/syntax or use mode='write_full' with complete valid Python."
+            )
     _write_atomic(p, new)
     return _edit_result(path, old, new, digest)
 
