@@ -12,7 +12,6 @@ import os
 import re
 import shlex
 import subprocess
-import textwrap
 import threading
 import time
 import traceback
@@ -273,7 +272,7 @@ def _compact_base(tool: str, full: dict[str, Any]) -> dict[str, Any]:
     elif tool == "list_directory" and isinstance(r.get("entries"), list):
         r["entries"] = [e["path"] + ("/" if e["kind"] == "directory" else "") for e in r["entries"]]
     elif tool == "search_text" and isinstance(r.get("matches"), list):
-        r["matches"] = [f"{m['path']}:{m['line']}: {m['text'][:180]}" for m in r["matches"]]
+        r["matches"] = [f"{m['path']}:{m['line']}:{_line_hash(m['text'])}| {m['text'][:180]}" for m in r["matches"]]
     elif tool == "check_workspace_changes" and isinstance(r.get("changes"), list):
         r["changes"] = [
             f"{c['status']} {c['path']}" + (f" <- {c['original_path']}" if "original_path" in c else "")
@@ -645,7 +644,7 @@ def _format_hashlines(lines: list[str], start_line: int = 1) -> str:
 @mcp.tool
 @logged_tool
 def read_file(path: str, start_line: int = 1, max_lines: int = 250) -> dict[str, Any]:
-    """Read a repository-relative file with hashline anchors ('line:hash| code'). For long files, use start_line=next_line. Never use for session.md (use session_log instead)."""
+    """Read a repository-relative file with hashline anchors ('line:hash| code', e.g. '42:a3| def foo():'). Use these anchors with edit_file(mode='replace_lines'). For long files, use start_line=next_line. Never use for session.md (use session_log instead)."""
     if path.replace("\\", "/").lower().endswith("session.md"):
         raise PolicyError("session.md is not a repository file. Use session_log(action='read').")
     if start_line < 1 or not 1 <= max_lines <= 1000:
@@ -728,61 +727,18 @@ def create_file(path: str, content: str) -> dict[str, Any]:
     if p.exists():
         raise PolicyError("FILE_EXISTS: read and use edit_file instead")
     _write_atomic(p, content)
-    return _edit_result(path, "", content, None)
-
-
-def _replace_with_fallback(old: str, old_text: str, new_text: str) -> tuple[str, str]:
-    """3-stage replace_exact cascade (Aider/OpenCode style): exact -> rstrip -> relative indentation."""
-    if old_text in old:
-        if old.count(old_text) != 1:
-            raise PolicyError("old_text is not unique. Include more surrounding lines or use mode='replace_lines'.")
-        return old.replace(old_text, new_text, 1), "exact"
-
-    old_lines = old.splitlines(keepends=True)
-    src_lines = old_text.splitlines()
-    if not src_lines:
-        raise PolicyError("old_text must not be empty.")
-    n = len(src_lines)
-
-    # Stage 2: ignore trailing whitespace per line
-    src_rstrip = [l.rstrip() for l in src_lines]
-    hits = [i for i in range(len(old_lines) - n + 1) if [l.rstrip() for l in old_lines[i : i + n]] == src_rstrip]
-    if len(hits) == 1:
-        i = hits[0]
-        rep = new_text + ("\n" if new_text and not new_text.endswith("\n") and i + n < len(old_lines) else "")
-        return "".join(old_lines[:i]) + rep + "".join(old_lines[i + n :]), "rstrip"
-    if len(hits) > 1:
-        raise PolicyError("old_text is not unique (multiple whitespace-normalized matches). Include more context.")
-
-    # Stage 3: indentation-flexible match (re-indents new_text to match file's base indent)
-    src_dedented = textwrap.dedent("\n".join(src_lines)).splitlines()
-    ind_hits = []
-    for i in range(len(old_lines) - n + 1):
-        chunk = [l.rstrip("\r\n") for l in old_lines[i : i + n]]
-        if textwrap.dedent("\n".join(chunk)).splitlines() == src_dedented:
-            ind_hits.append(i)
-    if len(ind_hits) == 1:
-        i = ind_hits[0]
-        chunk = [l.rstrip("\r\n") for l in old_lines[i : i + n]]
-        non_empty = [l for l in chunk if l.strip()]
-        base_indent = ""
-        if non_empty:
-            min_ws = min(len(l) - len(l.lstrip(" \t")) for l in non_empty)
-            base_indent = non_empty[0][:min_ws]
-        reindented = "\n".join((base_indent + l if l.strip() else l) for l in textwrap.dedent(new_text).splitlines())
-        if i + n < len(old_lines) or old.endswith("\n"):
-            reindented += "\n"
-        return "".join(old_lines[:i]) + reindented + "".join(old_lines[i + n :]), "indent_flexible"
-    if len(ind_hits) > 1:
-        raise PolicyError("old_text is not unique (multiple indentation-normalized matches). Include more context.")
-
-    raise PolicyError("old_text not found. Use mode='replace_lines' (with start_line/end_line from read_file) or mode='write_full'.")
+    res = _edit_result(path, "", content, None)
+    if p.suffix in {".py", ".pyi"}:
+        warnings = _quick_ruff(path)
+        if warnings:
+            res["lint_warnings"] = warnings
+    return res
 
 
 def _parse_anchor(anchor: str, lines: list[str], label: str) -> int:
     m = re.fullmatch(r"(\d+):([0-9a-fA-F]{2})", anchor.strip())
     if not m:
-        raise PolicyError(f"INVALID_ANCHOR: {label} must look like '42:a3' (from read_file).")
+        raise PolicyError(f"INVALID_ANCHOR: {label} must look like '42:a3' (copied from read_file or search_text).")
     lineno, expected = int(m.group(1)), m.group(2).lower()
     if not 1 <= lineno <= len(lines):
         raise PolicyError(f"INVALID_LINE_RANGE: {label} line {lineno} out of bounds (file has {len(lines)} lines).")
@@ -790,6 +746,22 @@ def _parse_anchor(anchor: str, lines: list[str], label: str) -> int:
     if actual != expected:
         raise PolicyError(f"ANCHOR_MISMATCH: line {lineno} hash is '{actual}', not '{expected}'. Call read_file again.")
     return lineno
+
+
+def _quick_ruff(path: str) -> list[str]:
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "ruff", "check", "--no-fix", "--output-format", "concise", path],
+            cwd=REPO_DIR,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        return []
+    if proc.returncode == 0:
+        return []
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip() and not line.startswith("Found ") and not line.startswith("[*]")][:10]
 
 
 def _updated_context(old: str, new: str, context_lines: int = 5) -> str:
@@ -812,43 +784,33 @@ def _updated_context(old: str, new: str, context_lines: int = 5) -> str:
 @logged_tool
 def edit_file(
     path: str,
-    mode: Literal["replace_exact", "replace_all", "replace_lines", "write_full"],
+    mode: Literal["replace_lines", "write_full"],
     new_text: str,
-    old_text: str = "",
-    start_line: int | None = None,
-    end_line: int | None = None,
-    start_anchor: str | None = None,
-    end_anchor: str | None = None,
+    start_anchor: str = "",
+    end_anchor: str = "",
 ) -> dict[str, Any]:
-    """Edit an existing file under src/dart_score_app/. Modes: 'replace_exact' (with whitespace/indentation fallback), 'replace_all', 'replace_lines' (pass start_line/end_line OR hashline start_anchor/end_anchor like '42:a3'), or 'write_full' (complete file rewrite without placeholders). Python files are syntax-checked before saving; returns the updated +-5 line snippet with new hashline anchors."""
+    """Edit an existing file under src/dart_score_app/. Two modes only: (1) 'replace_lines': replace inclusive line range using hashline anchors from read_file/search_text (e.g. start_anchor='33:a1', end_anchor='48:f2'). (2) 'write_full': rewrite the complete file without placeholders (ideal for small files <200 lines). Python files are syntax-checked before saving; always returns updated_snippet (+-5 lines with new hashline anchors) and immediate ruff lint_warnings if any."""
     p = _path(path, True)
     old, digest = _read(p)
     if PLACEHOLDER_RE.search(new_text):
         raise PolicyError("PLACEHOLDER_BLOCKED: do not write ellipsis placeholders like '... existing code ...'. Provide complete code.")
-    match_type = mode
     if mode == "write_full":
         if not new_text.strip():
             raise PolicyError("EMPTY_WRITE_BLOCKED: write_full requires complete non-empty file content.")
         new = new_text
-    elif mode == "replace_lines":
+    else:
         lines = old.splitlines(keepends=True)
         total = len(lines)
-        if start_anchor is not None:
-            start_line = _parse_anchor(start_anchor, lines, "start_anchor")
-        if end_anchor is not None:
-            end_line = _parse_anchor(end_anchor, lines, "end_anchor")
-        if start_line is None or end_line is None or start_line < 1 or end_line < start_line or end_line > max(total, 1):
-            raise PolicyError(f"INVALID_LINE_RANGE: file has {total} lines; provide 1 <= start_line <= end_line <= {max(total, 1)}.")
+        if not start_anchor or not end_anchor:
+            raise PolicyError("MISSING_ANCHOR: mode='replace_lines' requires both start_anchor and end_anchor (e.g. '33:a1', '48:f2').")
+        start_line = _parse_anchor(start_anchor, lines, "start_anchor")
+        end_line = _parse_anchor(end_anchor, lines, "end_anchor")
+        if end_line < start_line:
+            raise PolicyError(f"INVALID_LINE_RANGE: end_anchor line {end_line} < start_anchor line {start_line}.")
         replacement = new_text
         if replacement and not replacement.endswith("\n") and end_line < total:
             replacement += "\n"
         new = "".join(lines[: start_line - 1]) + replacement + "".join(lines[end_line:]) if total else replacement
-    elif mode == "replace_exact":
-        new, match_type = _replace_with_fallback(old, old_text, new_text)
-    else:
-        if not old_text or old_text not in old:
-            raise PolicyError("Exact old_text not found for replace_all.")
-        new = old.replace(old_text, new_text)
     if new == old:
         raise PolicyError("NO_OP_EDIT: edit produced no changes. Provide different new_text or move on.")
     if p.suffix in {".py", ".pyi"}:
@@ -861,8 +823,11 @@ def edit_file(
             )
     _write_atomic(p, new)
     res = _edit_result(path, old, new, digest)
-    res["match_type"] = match_type
     res["updated_snippet"] = _updated_context(old, new)
+    if p.suffix in {".py", ".pyi"}:
+        warnings = _quick_ruff(path)
+        if warnings:
+            res["lint_warnings"] = warnings
     return res
 
 
