@@ -12,9 +12,9 @@ import os
 import re
 import shlex
 import subprocess
+import textwrap
 import threading
 import time
-import tokenize
 import traceback
 from datetime import UTC, datetime
 from functools import wraps
@@ -65,8 +65,6 @@ SKIP_DIRS = {".git", ".venv", "venv", "__pycache__", ".mypy_cache", ".ruff_cache
 TEST_FILE_PATTERN = "tests_*.py"
 TASK_FILE_RE = re.compile(r"docs/tasks/task-\d{2}\.md")
 
-DELETE_COUNT: dict[str, int] = {}
-TRASH_DIR = LOG_DIR / "trash"
 TEST_IMPORT_RE = re.compile(r"^\s*from\s+dart_score_app((?:\.\w+)+)\s+import", re.M)
 LAST_ACCEPTANCE: dict[str, Any] = {"snapshot": None, "status": None}
 LAST_GATES: dict[str, Any] = {"snapshot": None, "status": None}
@@ -76,7 +74,6 @@ CONSECUTIVE_DUP_BLOCKS: int = 0
 MAX_IDENTICAL_CALLS_PER_SNAPSHOT: int = 2
 PLACEHOLDER_RE = re.compile(r"\.\.\.\s*(?:existing|rest of|remaining|unchanged)\s+code\s*\.\.\.", re.I)
 
-INITIAL_FILES = {p.relative_to(REPO_DIR).as_posix() for p in SOURCE_DIR.rglob("*.py")} if SOURCE_DIR.exists() else set()
 
 
 class PolicyError(Exception):
@@ -297,7 +294,7 @@ def _compact_base(tool: str, full: dict[str, Any]) -> dict[str, Any]:
                 gates[name]["artifact_id"] = g.get("artifact_id")
         r["results"] = gates
         return r
-    elif tool in ("run_pytest", "run_task_acceptance", "collect_tests"):
+    elif tool in ("run_pytest", "run_task_acceptance"):
         if "failures" in full:
             r.pop("stdout", None)
             r.pop("stderr", None)
@@ -309,8 +306,6 @@ def _compact_base(tool: str, full: dict[str, Any]) -> dict[str, Any]:
                     r[key] = _clip(full[key], limit, tail=True)
                 else:
                     r.pop(key, None)
-        if tool == "collect_tests":
-            r["note"] = "Collection success is not test success."
     elif tool == "read_diff":
         r["stdout"] = _clip(full.get("stdout"), 4000)
         if not full.get("stderr"):
@@ -381,7 +376,8 @@ def logged_tool(func):
                         "Change your arguments, call edit_file (e.g. mode='replace_lines' or 'write_full'), or move on."
                     )
                 SEEN_CALL_COUNTS[call_sig] = seen_n + 1
-                CONSECUTIVE_DUP_BLOCKS = 0
+                if func.__name__ != "session_log":
+                    CONSECUTIVE_DUP_BLOCKS = 0
                 result = func(*args, **kwargs)
                 snap_after = _snapshot()
                 if snap_after != snap_before:
@@ -638,31 +634,30 @@ def list_directory(path: str = ".", max_depth: int = 2) -> dict[str, Any]:
     return _result(entries=entries[:2000], truncated=len(entries) > 2000, exists=root.exists())
 
 
-@mcp.tool
-@logged_tool
-def find_files(pattern: str, scope: str = ".") -> dict[str, Any]:
-    """Find files matching a glob pattern (e.g. '*.py') within repository-relative scope."""
-    paths = [p.relative_to(REPO_DIR).as_posix() for p in _files(scope, pattern)]
-    return _result(paths=paths[:2000], truncated=len(paths) > 2000)
+def _line_hash(line: str) -> str:
+    return hashlib.sha1(line.rstrip("\r\n").encode("utf-8")).hexdigest()[:2]
+
+
+def _format_hashlines(lines: list[str], start_line: int = 1) -> str:
+    return "\n".join(f"{i}:{_line_hash(line)}| {line}" for i, line in enumerate(lines, start_line))
 
 
 @mcp.tool
 @logged_tool
 def read_file(path: str, start_line: int = 1, max_lines: int = 250) -> dict[str, Any]:
-    """Read a repository-relative file with line numbers and sha256 (needed for edit_file/delete_file). For long files, use start_line=next_line. Never use for session.md (use session_log instead)."""
+    """Read a repository-relative file with hashline anchors ('line:hash| code'). For long files, use start_line=next_line. Never use for session.md (use session_log instead)."""
     if path.replace("\\", "/").lower().endswith("session.md"):
         raise PolicyError("session.md is not a repository file. Use session_log(action='read').")
     if start_line < 1 or not 1 <= max_lines <= 1000:
         raise PolicyError("Invalid line range")
-    text, digest = _read(_path(path))
+    text, _ = _read(_path(path))
     lines = text.splitlines()
     selected = lines[start_line - 1 : start_line - 1 + max_lines]
-    content = "\n".join(f"{i}: {line}" for i, line in enumerate(selected, start_line))
+    content = _format_hashlines(selected, start_line)
     if len(content) > 60000:
         raise PolicyError("Requested range is too large; use fewer lines.")
     return _result(
         path=path,
-        sha256=digest,
         total_lines=len(lines),
         content=content,
         next_line=start_line + len(selected) if start_line + len(selected) <= len(lines) else None,
@@ -736,24 +731,101 @@ def create_file(path: str, content: str) -> dict[str, Any]:
     return _edit_result(path, "", content, None)
 
 
+def _replace_with_fallback(old: str, old_text: str, new_text: str) -> tuple[str, str]:
+    """3-stage replace_exact cascade (Aider/OpenCode style): exact -> rstrip -> relative indentation."""
+    if old_text in old:
+        if old.count(old_text) != 1:
+            raise PolicyError("old_text is not unique. Include more surrounding lines or use mode='replace_lines'.")
+        return old.replace(old_text, new_text, 1), "exact"
+
+    old_lines = old.splitlines(keepends=True)
+    src_lines = old_text.splitlines()
+    if not src_lines:
+        raise PolicyError("old_text must not be empty.")
+    n = len(src_lines)
+
+    # Stage 2: ignore trailing whitespace per line
+    src_rstrip = [l.rstrip() for l in src_lines]
+    hits = [i for i in range(len(old_lines) - n + 1) if [l.rstrip() for l in old_lines[i : i + n]] == src_rstrip]
+    if len(hits) == 1:
+        i = hits[0]
+        rep = new_text + ("\n" if new_text and not new_text.endswith("\n") and i + n < len(old_lines) else "")
+        return "".join(old_lines[:i]) + rep + "".join(old_lines[i + n :]), "rstrip"
+    if len(hits) > 1:
+        raise PolicyError("old_text is not unique (multiple whitespace-normalized matches). Include more context.")
+
+    # Stage 3: indentation-flexible match (re-indents new_text to match file's base indent)
+    src_dedented = textwrap.dedent("\n".join(src_lines)).splitlines()
+    ind_hits = []
+    for i in range(len(old_lines) - n + 1):
+        chunk = [l.rstrip("\r\n") for l in old_lines[i : i + n]]
+        if textwrap.dedent("\n".join(chunk)).splitlines() == src_dedented:
+            ind_hits.append(i)
+    if len(ind_hits) == 1:
+        i = ind_hits[0]
+        chunk = [l.rstrip("\r\n") for l in old_lines[i : i + n]]
+        non_empty = [l for l in chunk if l.strip()]
+        base_indent = ""
+        if non_empty:
+            min_ws = min(len(l) - len(l.lstrip(" \t")) for l in non_empty)
+            base_indent = non_empty[0][:min_ws]
+        reindented = "\n".join((base_indent + l if l.strip() else l) for l in textwrap.dedent(new_text).splitlines())
+        if i + n < len(old_lines) or old.endswith("\n"):
+            reindented += "\n"
+        return "".join(old_lines[:i]) + reindented + "".join(old_lines[i + n :]), "indent_flexible"
+    if len(ind_hits) > 1:
+        raise PolicyError("old_text is not unique (multiple indentation-normalized matches). Include more context.")
+
+    raise PolicyError("old_text not found. Use mode='replace_lines' (with start_line/end_line from read_file) or mode='write_full'.")
+
+
+def _parse_anchor(anchor: str, lines: list[str], label: str) -> int:
+    m = re.fullmatch(r"(\d+):([0-9a-fA-F]{2})", anchor.strip())
+    if not m:
+        raise PolicyError(f"INVALID_ANCHOR: {label} must look like '42:a3' (from read_file).")
+    lineno, expected = int(m.group(1)), m.group(2).lower()
+    if not 1 <= lineno <= len(lines):
+        raise PolicyError(f"INVALID_LINE_RANGE: {label} line {lineno} out of bounds (file has {len(lines)} lines).")
+    actual = _line_hash(lines[lineno - 1])
+    if actual != expected:
+        raise PolicyError(f"ANCHOR_MISMATCH: line {lineno} hash is '{actual}', not '{expected}'. Call read_file again.")
+    return lineno
+
+
+def _updated_context(old: str, new: str, context_lines: int = 5) -> str:
+    old_l, new_l = old.splitlines(), new.splitlines()
+    first = 0
+    while first < len(old_l) and first < len(new_l) and old_l[first] == new_l[first]:
+        first += 1
+    end_old, end_new = len(old_l), len(new_l)
+    while end_old > first and end_new > first and old_l[end_old - 1] == new_l[end_new - 1]:
+        end_old -= 1
+        end_new -= 1
+    lo = max(0, first - context_lines)
+    hi = min(len(new_l), max(end_new, first + 1) + context_lines)
+    if hi - lo > 80:
+        hi = lo + 80
+    return _format_hashlines(new_l[lo:hi], lo + 1)
+
+
 @mcp.tool
 @logged_tool
 def edit_file(
     path: str,
-    expected_sha256: str,
     mode: Literal["replace_exact", "replace_all", "replace_lines", "write_full"],
     new_text: str,
     old_text: str = "",
     start_line: int | None = None,
     end_line: int | None = None,
+    start_anchor: str | None = None,
+    end_anchor: str | None = None,
 ) -> dict[str, Any]:
-    """Edit an existing file under src/dart_score_app/. Pass expected_sha256 from read_file or the previous edit_file/create_file new_hash. Modes: 'replace_exact' (small exact snippet), 'replace_all', 'replace_lines' (1-based inclusive start_line/end_line from read_file), or 'write_full' (complete file rewrite without placeholders). Python files are syntax-checked before saving; invalid syntax is rejected without modifying the file."""
+    """Edit an existing file under src/dart_score_app/. Modes: 'replace_exact' (with whitespace/indentation fallback), 'replace_all', 'replace_lines' (pass start_line/end_line OR hashline start_anchor/end_anchor like '42:a3'), or 'write_full' (complete file rewrite without placeholders). Python files are syntax-checked before saving; returns the updated +-5 line snippet with new hashline anchors."""
     p = _path(path, True)
     old, digest = _read(p)
-    if digest != expected_sha256:
-        raise PolicyError("FILE_VERSION_CONFLICT: call read_file again to get the current content and sha256.")
     if PLACEHOLDER_RE.search(new_text):
         raise PolicyError("PLACEHOLDER_BLOCKED: do not write ellipsis placeholders like '... existing code ...'. Provide complete code.")
+    match_type = mode
     if mode == "write_full":
         if not new_text.strip():
             raise PolicyError("EMPTY_WRITE_BLOCKED: write_full requires complete non-empty file content.")
@@ -761,18 +833,22 @@ def edit_file(
     elif mode == "replace_lines":
         lines = old.splitlines(keepends=True)
         total = len(lines)
+        if start_anchor is not None:
+            start_line = _parse_anchor(start_anchor, lines, "start_anchor")
+        if end_anchor is not None:
+            end_line = _parse_anchor(end_anchor, lines, "end_anchor")
         if start_line is None or end_line is None or start_line < 1 or end_line < start_line or end_line > max(total, 1):
             raise PolicyError(f"INVALID_LINE_RANGE: file has {total} lines; provide 1 <= start_line <= end_line <= {max(total, 1)}.")
         replacement = new_text
         if replacement and not replacement.endswith("\n") and end_line < total:
             replacement += "\n"
         new = "".join(lines[: start_line - 1]) + replacement + "".join(lines[end_line:]) if total else replacement
+    elif mode == "replace_exact":
+        new, match_type = _replace_with_fallback(old, old_text, new_text)
     else:
         if not old_text or old_text not in old:
-            raise PolicyError("Exact old_text not found. Use mode='replace_lines' (with start_line/end_line) or mode='write_full' instead.")
-        if mode == "replace_exact" and old.count(old_text) != 1:
-            raise PolicyError("old_text is not unique. Include more surrounding lines or use mode='replace_lines'.")
-        new = old.replace(old_text, new_text, 1 if mode == "replace_exact" else -1)
+            raise PolicyError("Exact old_text not found for replace_all.")
+        new = old.replace(old_text, new_text)
     if new == old:
         raise PolicyError("NO_OP_EDIT: edit produced no changes. Provide different new_text or move on.")
     if p.suffix in {".py", ".pyi"}:
@@ -784,126 +860,10 @@ def edit_file(
                 "File was NOT modified. Fix indentation/syntax or use mode='write_full' with complete valid Python."
             )
     _write_atomic(p, new)
-    return _edit_result(path, old, new, digest)
-
-
-@mcp.tool
-@logged_tool
-def move_file(path: str, destination: str, expected_sha256: str) -> dict[str, Any]:
-    """Rename/move a newly created file under src/dart_score_app/ using its sha256. Never overwrites destination or moves pre-existing files."""
-    p, target = _path(path, True), _path(destination, True)
-    _, digest = _read(p)
-    if digest != expected_sha256 or target.exists():
-        raise PolicyError("Hash mismatch or destination exists")
-    if p.relative_to(REPO_DIR).as_posix() in INITIAL_FILES:
-        raise PolicyError("PROTECTED_EXISTING_FILE: this file existed before the session. Change it with edit_file.")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    p.rename(target)
-    return _result(path=path, destination=destination, sha256=digest)
-
-
-@mcp.tool
-@logged_tool
-def delete_file(path: str, expected_sha256: str) -> dict[str, Any]:
-    """Delete an obsolete newly created file under src/dart_score_app/ (requires sha256). NEVER use delete_file + create_file to rewrite an existing file; use edit_file instead."""
-    p = _path(path, True)
-    _, digest = _read(p)
-    if digest != expected_sha256:
-        raise PolicyError("FILE_VERSION_CONFLICT")
-
-    rel = p.relative_to(REPO_DIR).as_posix()
-    if rel in INITIAL_FILES:
-        raise PolicyError("PROTECTED_EXISTING_FILE: this file existed before the session. Change it with edit_file.")
-    if DELETE_COUNT.get(rel, 0) >= 2:
-        raise PolicyError(
-            "DELETE_LIMIT: this file was already deleted twice in this session. "
-            "Do not rewrite files by delete + create. Use read_file, then edit_file with replace_exact."
-        )
-    TRASH_DIR.mkdir(parents=True, exist_ok=True)
-    (TRASH_DIR / f"{int(time.time())}_{p.name}").write_bytes(p.read_bytes())
-    DELETE_COUNT[rel] = DELETE_COUNT.get(rel, 0) + 1
-
-    p.unlink()
-    return _result(path=path, deleted=True, previous_hash=digest)
-
-
-@mcp.tool
-@logged_tool
-def inspect_python(path: str) -> dict[str, Any]:
-    """Return static AST symbols, imports, and NotImplementedError placeholders of one Python file without executing it."""
-    text, digest = _read(_path(path))
-    try:
-        tree = ast.parse(text, filename=path)
-    except SyntaxError as exc:
-        return _result(
-            "failed",
-            failure_domain="project",
-            code="PY_SYNTAX_ERROR",
-            path=path,
-            line=exc.lineno,
-            column=exc.offset,
-            message=exc.msg,
-            source=exc.text,
-            sha256=digest,
-        )
-    symbols, imports, placeholders = [], [], []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            item = {
-                "name": node.name,
-                "kind": type(node).__name__,
-                "line": node.lineno,
-                "end_line": node.end_lineno,
-                "decorators": [ast.unparse(x) for x in node.decorator_list],
-            }
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                item.update(
-                    arguments=ast.unparse(node.args),
-                    returns=ast.unparse(node.returns) if node.returns else None,
-                )
-            symbols.append(item)
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            imports.append({"line": node.lineno, "statement": ast.unparse(node)})
-        if isinstance(node, ast.Raise) and node.exc is not None and "NotImplementedError" in ast.unparse(node.exc):
-            placeholders.append({"line": node.lineno, "kind": "NotImplementedError"})
-    return _result(
-        path=path,
-        sha256=digest,
-        symbols=symbols,
-        imports=imports,
-        placeholders=placeholders,
-        note="Static inventory only. Missing dynamic symbols are not classified as defects.",
-    )
-
-
-@mcp.tool
-@logged_tool
-def check_python_syntax(scope: str = "src/dart_score_app") -> dict[str, Any]:
-    """Compile all .py files in scope in memory to catch SyntaxErrors quickly without running imports. Call only after Python files exist."""
-    errors, count = [], 0
-    for p in _files(scope, "*.py"):
-        count += 1
-        rel = p.relative_to(REPO_DIR).as_posix()
-        try:
-            with tokenize.open(p) as handle:
-                compile(handle.read(), rel, "exec", dont_inherit=True)
-        except (SyntaxError, UnicodeError) as exc:
-            errors.append(
-                {
-                    "path": rel,
-                    "type": type(exc).__name__,
-                    "message": str(exc),
-                    "line": getattr(exc, "lineno", None),
-                    "column": getattr(exc, "offset", None),
-                    "source": getattr(exc, "text", None),
-                }
-            )
-    return _result(
-        "blocked" if not count else "failed" if errors else "passed",
-        checked_files=count,
-        errors=errors,
-        note="No files checked" if not count else "Compilation only; no imports executed.",
-    )
+    res = _edit_result(path, old, new, digest)
+    res["match_type"] = match_type
+    res["updated_snippet"] = _updated_context(old, new)
+    return res
 
 
 def _test_targets(targets: list[str], full_collection: bool = False) -> list[str]:
@@ -948,7 +908,7 @@ def _enforce_pytest_scope(validated: list[str]) -> None:
         if name not in allowed:
             raise PolicyError(
                 f"TEST_SCOPE: {name} is not part of this task. Allowed: {', '.join(sorted(allowed))}. "
-                "Use collect_tests to inspect import or collection errors in other reference files."
+                "Use run_task_acceptance or run_pytest on allowed task test files."
             )
 
 
@@ -1036,13 +996,6 @@ def run_task_acceptance(include_regression: bool = False) -> dict[str, Any]:
     result["task"] = task
     result["targets_run"] = targets if len(targets) <= 10 else f"{len(targets)} targets"
     return result
-
-
-@mcp.tool
-@logged_tool
-def collect_tests(test_targets: list[str]) -> dict[str, Any]:
-    """Collect tests (--collect-only) to check imports/collection across reference test files without running test bodies."""
-    return _pytest(test_targets, True)
 
 
 @mcp.tool
@@ -1170,22 +1123,6 @@ def read_output(
             if (OUTPUT_DIR / f"{artifact_id}.meta.json").exists()
             else None
         ),
-        next_line=start_line + len(selected) if start_line + len(selected) <= len(lines) else None,
-    )
-
-
-@mcp.tool
-@logged_tool
-def read_action_log(start_line: int = 1, max_lines: int = 30) -> dict[str, Any]:
-    """Read raw MCP action log lines for debugging. Normally not needed during implementation."""
-    if start_line < 1 or not 1 <= max_lines <= 100:
-        raise PolicyError("Invalid range")
-    lines = LOG_FILE.read_text(encoding="utf-8").splitlines() if LOG_FILE.exists() else []
-    selected = lines[start_line - 1 : start_line - 1 + max_lines]
-    if sum(map(len, selected)) > 60000:
-        raise PolicyError("Use fewer lines")
-    return _result(
-        records=[json.loads(x) for x in selected],
         next_line=start_line + len(selected) if start_line + len(selected) <= len(lines) else None,
     )
 
