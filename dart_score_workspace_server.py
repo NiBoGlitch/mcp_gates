@@ -70,6 +70,7 @@ LAST_GATES: dict[str, Any] = {"snapshot": None, "status": None}
 LAST_CALL_SNAPSHOT: str | None = None
 SEEN_CALL_COUNTS: dict[str, int] = {}
 CONSECUTIVE_DUP_BLOCKS: int = 0
+LAST_CALL_SIG: str = ""
 MAX_IDENTICAL_CALLS_PER_SNAPSHOT: int = 2
 PLACEHOLDER_RE = re.compile(r"\.\.\.\s*(?:existing|rest of|remaining|unchanged)\s+code\s*\.\.\.", re.I)
 
@@ -355,15 +356,18 @@ def logged_tool(func):
         _write_log({**common, "event": "started", "arguments": dict(bound.arguments)})
         try:
             with RUN_LOCK:
-                global LAST_CALL_SNAPSHOT, CONSECUTIVE_DUP_BLOCKS
+                global LAST_CALL_SNAPSHOT, CONSECUTIVE_DUP_BLOCKS, LAST_CALL_SIG
                 snap_before = _snapshot()
                 if snap_before != LAST_CALL_SNAPSHOT:
                     SEEN_CALL_COUNTS.clear()
                     LAST_CALL_SNAPSHOT = snap_before
                     CONSECUTIVE_DUP_BLOCKS = 0
+                    LAST_CALL_SIG = ""
                 call_sig = json.dumps({"tool": func.__name__, "args": dict(bound.arguments)}, sort_keys=True, default=str)
                 seen_n = SEEN_CALL_COUNTS.get(call_sig, 0)
-                if seen_n >= MAX_IDENTICAL_CALLS_PER_SNAPSHOT:
+                is_read_file = func.__name__ == "read_file"
+                dup_limit = 5 if is_read_file else MAX_IDENTICAL_CALLS_PER_SNAPSHOT
+                if (is_read_file and call_sig == LAST_CALL_SIG) or seen_n >= dup_limit:
                     CONSECUTIVE_DUP_BLOCKS += 1
                     if CONSECUTIVE_DUP_BLOCKS >= 5:
                         raise PolicyError(
@@ -377,12 +381,14 @@ def logged_tool(func):
                 SEEN_CALL_COUNTS[call_sig] = seen_n + 1
                 if func.__name__ != "session_log":
                     CONSECUTIVE_DUP_BLOCKS = 0
+                LAST_CALL_SIG = call_sig
                 result = func(*args, **kwargs)
                 snap_after = _snapshot()
                 if snap_after != snap_before:
                     SEEN_CALL_COUNTS.clear()
                     LAST_CALL_SNAPSHOT = snap_after
                     CONSECUTIVE_DUP_BLOCKS = 0
+                    LAST_CALL_SIG = ""
         except EnvironmentBlocked as exc:
             result = _result("blocked", failure_domain="environment", reason=str(exc))
         except PolicyError as exc:
@@ -775,8 +781,8 @@ def _updated_context(old: str, new: str, context_lines: int = 5) -> str:
         end_new -= 1
     lo = max(0, first - context_lines)
     hi = min(len(new_l), max(end_new, first + 1) + context_lines)
-    if hi - lo > 80:
-        hi = lo + 80
+    if hi - lo > 150:
+        hi = lo + 150
     return _format_hashlines(new_l[lo:hi], lo + 1)
 
 
