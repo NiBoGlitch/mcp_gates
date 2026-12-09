@@ -138,6 +138,62 @@ function Get-TestInfo([string]$text) {
   return $r.ToArray()
 }
 
+function Write-ActionPreview([string]$tool, $a, $res) {
+  switch ($tool) {
+    'session_log' {
+      $act = if ($a -and $a.PSObject.Properties['action']) { [string]$a.action } else { '' }
+      if ($act -eq 'read') { return }
+      if ($act -in 'delete','clear','overwrite','replace') {
+        Write-Both ("    ! session_log [$act] (Inhalt entfernt/ueberschrieben)") 'Magenta'
+      }
+      $txt = ''
+      foreach ($k in 'content','text','entry','body') {
+        if ($a -and $a.PSObject.Properties[$k] -and $a.$k) { $txt = [string]$a.$k; break }
+      }
+      if (-not $txt) { return }
+      $lines = @($txt -replace "`r", '' -split "`n" | Where-Object { $_.Trim() -ne '' })
+      $max = 8
+      foreach ($ln in ($lines | Select-Object -First $max)) {
+        $s = if ($ln.Length -gt 110) { $ln.Substring(0, 107) + '...' } else { $ln }
+        Write-Both ("    | $s") 'DarkCyan'
+      }
+      if ($lines.Count -gt $max) {
+        Write-Both ("    | ... (+$($lines.Count - $max) weitere Zeilen)") 'DarkGray'
+      }
+    }
+    { $_ -in 'edit_file','create_file' } {
+      if (-not ($res -and $res.PSObject.Properties['diff'] -and $res.diff)) { return }
+      $dLines = @(([string]$res.diff) -replace "`r", '' -split "`n")
+      $delShown = 0; $delMore = 0; $addShown = 0; $addMore = 0
+      foreach ($ln in $dLines) {
+        if ($ln.StartsWith('@@')) {
+          Write-Both ("    $ln") 'DarkGray'
+        } elseif ($ln.StartsWith('-') -and -not $ln.StartsWith('---')) {
+          if ($delShown -lt 10) {
+            $s = if ($ln.Length -gt 110) { $ln.Substring(0, 107) + '...' } else { $ln }
+            Write-Both ("    $s") 'Red'
+            $delShown++
+          } else { $delMore++ }
+        } elseif ($ln.StartsWith('+') -and -not $ln.StartsWith('+++')) {
+          if ($addShown -lt 6) {
+            $s = if ($ln.Length -gt 110) { $ln.Substring(0, 107) + '...' } else { $ln }
+            Write-Both ("    $s") 'DarkGreen'
+            $addShown++
+          } else { $addMore++ }
+        }
+      }
+      if ($delMore -gt 0) { Write-Both ("    - ... (+$delMore weitere entfernte Zeilen)") 'DarkRed' }
+      if ($addMore -gt 0) { Write-Both ("    + ... (+$addMore weitere neue Zeilen)") 'DarkGray' }
+    }
+    'delete_file' {
+      Write-Both ("    ! GELOESCHT: $($a.path)") 'Red'
+    }
+    'move_file' {
+      Write-Both ("    ! VERSCHOBEN: $($a.path) -> $($a.destination)") 'DarkYellow'
+    }
+  }
+}
+
 function Handle([string]$raw) {
   if (-not $raw.Trim()) { return }
   $e = $raw | ConvertFrom-Json
@@ -149,6 +205,7 @@ function Handle([string]$raw) {
       $byId[$key] = @{
         Arg  = Get-ArgSummary $e.tool $e.arguments
         Path = if ($e.arguments -and $e.arguments.PSObject.Properties['path']) { [string]$e.arguments.path } else { '' }
+        Args = $e.arguments
       }
     }
     return
@@ -168,7 +225,7 @@ function Handle([string]$raw) {
 
   if ($e.event -ne 'finished') { return }
 
-  $meta = if ($key -and $byId.ContainsKey($key)) { $byId[$key] } else { @{ Arg = ''; Path = '' } }
+  $meta = if ($key -and $byId.ContainsKey($key)) { $byId[$key] } else { @{ Arg = ''; Path = ''; Args = $null } }
   $argText = $meta.Arg
   $p = $meta.Path
 
@@ -231,6 +288,10 @@ function Handle([string]$raw) {
   $line = '{0:HH:mm:ss} +{1} {2} #{3,-3} {4,-22} {5,-7} {6}{7}{8}{9}' -f $ts, $elapsed, $dur, $script:n, $e.tool, $st, $argText, $extra, $ctxTag, $reason
   $color = switch ($st) { 'passed' { 'Green' } 'blocked' { 'Yellow' } default { 'Red' } }
   Write-Both $line $color
+
+  if ($st -eq 'passed') {
+    Write-ActionPreview $e.tool $meta.Args $e.result
+  }
 
   if ($e.tool -in $testTools) {
     $k = if ($key) { $key } else { "n$script:n" }
