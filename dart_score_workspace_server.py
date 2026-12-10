@@ -14,11 +14,13 @@ import shlex
 import subprocess
 import threading
 import time
+import sys
 import traceback
 from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+from pydantic import Field
 from uuid import uuid4
 
 
@@ -71,6 +73,7 @@ LAST_CALL_SNAPSHOT: str | None = None
 SEEN_CALL_COUNTS: dict[str, int] = {}
 CONSECUTIVE_DUP_BLOCKS: int = 0
 LAST_CALL_SIG: str = ""
+GATE_STATE: dict[str, bool] = {"acceptance": False, "quality": False, "scope": False, "final_log": False}
 MAX_IDENTICAL_CALLS_PER_SNAPSHOT: int = 2
 PLACEHOLDER_RE = re.compile(r"\.\.\.\s*(?:existing|rest of|remaining|unchanged)\s+code\s*\.\.\.", re.I)
 
@@ -345,6 +348,38 @@ def _compact(tool: str, full: dict[str, Any]) -> dict[str, Any]:
     return r
 
 
+def _next_action_hint() -> str:
+    if all(GATE_STATE.values()):
+        return "SESSION_COMPLETE: all gates and final session_log are complete. Stop calling tools and respond to the user now."
+    if GATE_STATE["acceptance"] and GATE_STATE["quality"] and GATE_STATE["scope"]:
+        return "ALL_GATES_PASSED: write one final summary via session_log(action='append') and then stop calling tools."
+    missing = [name for name, label in (
+        ("run_task_acceptance", "acceptance"),
+        ("run_quality_gates", "quality"),
+        ("check_workspace_changes", "scope"),
+    ) if not GATE_STATE[label]]
+    return f"Next required gate(s): {', '.join(missing)}."
+
+
+def _update_gate_state(tool_name: str, args: dict[str, Any], result: Any) -> None:
+    if not isinstance(result, dict):
+        return
+    status = result.get("status")
+    if tool_name == "run_task_acceptance" and status == "passed":
+        GATE_STATE["acceptance"] = True
+        result["next_action_hint"] = _next_action_hint()
+    elif tool_name == "run_quality_gates" and status == "passed":
+        GATE_STATE["quality"] = True
+        result["next_action_hint"] = _next_action_hint()
+    elif tool_name == "check_workspace_changes" and status == "passed" and result.get("scope_passed") is True:
+        GATE_STATE["scope"] = True
+        result["next_action_hint"] = _next_action_hint()
+    elif tool_name == "session_log" and status == "passed" and args.get("action") == "append":
+        if GATE_STATE["acceptance"] and GATE_STATE["quality"] and GATE_STATE["scope"]:
+            GATE_STATE["final_log"] = True
+            result["next_action_hint"] = _next_action_hint()
+
+
 def logged_tool(func):
     @wraps(func)
     def wrapper(*args, **kwargs):
@@ -363,6 +398,13 @@ def logged_tool(func):
                     LAST_CALL_SNAPSHOT = snap_before
                     CONSECUTIVE_DUP_BLOCKS = 0
                     LAST_CALL_SIG = ""
+                    for _k in GATE_STATE:
+                        GATE_STATE[_k] = False
+                if all(GATE_STATE.values()) and func.__name__ not in ("edit_file", "create_file"):
+                    raise PolicyError(
+                        "SESSION_COMPLETE: All acceptance tests, quality gates, scope checks, and final session_log are already complete. "
+                        "STOP calling tools immediately and output your final summary to the user now."
+                    )
                 call_sig = json.dumps({"tool": func.__name__, "args": dict(bound.arguments)}, sort_keys=True, default=str)
                 seen_n = SEEN_CALL_COUNTS.get(call_sig, 0)
                 is_read_file = func.__name__ == "read_file"
@@ -379,16 +421,19 @@ def logged_tool(func):
                         "Change your arguments, call edit_file (e.g. mode='replace_lines' or 'write_full'), or move on."
                     )
                 SEEN_CALL_COUNTS[call_sig] = seen_n + 1
-                if func.__name__ != "session_log":
+                if func.__name__ in ("edit_file", "create_file"):
                     CONSECUTIVE_DUP_BLOCKS = 0
                 LAST_CALL_SIG = call_sig
                 result = func(*args, **kwargs)
+                _update_gate_state(func.__name__, dict(bound.arguments), result)
                 snap_after = _snapshot()
                 if snap_after != snap_before:
                     SEEN_CALL_COUNTS.clear()
                     LAST_CALL_SNAPSHOT = snap_after
                     CONSECUTIVE_DUP_BLOCKS = 0
                     LAST_CALL_SIG = ""
+                    for _k in GATE_STATE:
+                        GATE_STATE[_k] = False
         except EnvironmentBlocked as exc:
             result = _result("blocked", failure_domain="environment", reason=str(exc))
         except PolicyError as exc:
@@ -649,8 +694,12 @@ def _format_hashlines(lines: list[str], start_line: int = 1) -> str:
 
 @mcp.tool
 @logged_tool
-def read_file(path: str, start_line: int = 1, max_lines: int = 250) -> dict[str, Any]:
-    """Read a repository-relative file with hashline anchors ('line:hash| code', e.g. '42:a3| def foo():'). Use these anchors with edit_file(mode='replace_lines'). For long files, use start_line=next_line. Never use for session.md (use session_log instead)."""
+def read_file(
+    path: Annotated[str, Field(description="Repository-relative file path, e.g. 'src/dart_score_app/domain/scoring.py'. Never 'session.md'.")],
+    start_line: Annotated[int, Field(ge=1, description="1-based first line to read (default 1).")] = 1,
+    max_lines: Annotated[int, Field(ge=1, le=1000, description="Maximum number of lines to return (default 250).")] = 250,
+) -> dict[str, Any]:
+    """Read a repository-relative file with hashline anchors ('line:hash| code', e.g. '42:a3| def foo():'). Do not re-read an unchanged file immediately; proceed to edit_file or run_pytest. Never use for session.md (use session_log instead)."""
     if path.replace("\\", "/").lower().endswith("session.md"):
         raise PolicyError("session.md is not a repository file. Use session_log(action='read').")
     if start_line < 1 or not 1 <= max_lines <= 1000:
@@ -789,13 +838,13 @@ def _updated_context(old: str, new: str, context_lines: int = 5) -> str:
 @mcp.tool
 @logged_tool
 def edit_file(
-    path: str,
-    mode: Literal["replace_lines", "write_full"],
-    new_text: str,
-    start_anchor: str = "",
-    end_anchor: str = "",
+    path: Annotated[str, Field(description="Writable file under src/dart_score_app/, e.g. 'src/dart_score_app/domain/checkout.py'.")],
+    mode: Annotated[Literal["write_full", "replace_lines"], Field(description="Prefer 'write_full' for files under 200 lines. Use 'replace_lines' only for targeted edits in large files.")],
+    new_text: Annotated[str, Field(description="Complete file content (for 'write_full') or replacement lines (for 'replace_lines'). Never use placeholders like '... existing code ...'.")],
+    start_anchor: Annotated[str, Field(description="Required for 'replace_lines' only: first line anchor copied from read_file/search_text, e.g. '33:a1'.")] = "",
+    end_anchor: Annotated[str, Field(description="Required for 'replace_lines' only: last inclusive line anchor, e.g. '48:f2'.")] = "",
 ) -> dict[str, Any]:
-    """Edit an existing file under src/dart_score_app/. Two modes only: (1) 'replace_lines': replace inclusive line range using hashline anchors from read_file/search_text (e.g. start_anchor='33:a1', end_anchor='48:f2'). (2) 'write_full': rewrite the complete file without placeholders (ideal for small files <200 lines). Python files are syntax-checked before saving; always returns updated_snippet (+-5 lines with new hashline anchors) and immediate ruff lint_warnings if any."""
+    """Edit an existing file under src/dart_score_app/. Prefer mode='write_full' for files under 200 lines to avoid syntax/indentation mismatches; use mode='replace_lines' with start_anchor and end_anchor only for large files. Python files are syntax-checked before saving and return updated_snippet plus immediate ruff lint_warnings. After a successful edit, run tests instead of re-reading the file."""
     p = _path(path, True)
     old, digest = _read(p)
     if PLACEHOLDER_RE.search(new_text):
@@ -808,7 +857,7 @@ def edit_file(
         lines = old.splitlines(keepends=True)
         total = len(lines)
         if not start_anchor or not end_anchor:
-            raise PolicyError("MISSING_ANCHOR: mode='replace_lines' requires both start_anchor and end_anchor (e.g. '33:a1', '48:f2').")
+            raise PolicyError("MISSING_ANCHOR: mode='replace_lines' requires both start_anchor and end_anchor (e.g. '33:a1', '48:f2'), or use mode='write_full'.")
         start_line = _parse_anchor(start_anchor, lines, "start_anchor")
         end_line = _parse_anchor(end_anchor, lines, "end_anchor")
         if end_line < start_line:
@@ -825,7 +874,7 @@ def edit_file(
         except SyntaxError as exc:
             raise PolicyError(
                 f"SYNTAX_ERROR_BLOCKED: {exc.__class__.__name__} at line {exc.lineno}: {exc.msg}. "
-                "File was NOT modified. Fix indentation/syntax or use mode='write_full' with complete valid Python."
+                "File was NOT modified. Use mode='write_full' with complete valid Python."
             )
     _write_atomic(p, new)
     res = _edit_result(path, old, new, digest)
