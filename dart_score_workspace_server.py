@@ -73,6 +73,7 @@ LAST_CALL_SNAPSHOT: str | None = None
 SEEN_CALL_COUNTS: dict[str, int] = {}
 CONSECUTIVE_DUP_BLOCKS: int = 0
 LAST_CALL_SIG: str = ""
+FULL_READ_FILES: set[str] = set()
 GATE_STATE: dict[str, bool] = {"acceptance": False, "quality": False, "scope": False, "final_log": False}
 MAX_IDENTICAL_CALLS_PER_SNAPSHOT: int = 2
 PLACEHOLDER_RE = re.compile(r"\.\.\.\s*(?:existing|rest of|remaining|unchanged)\s+code\s*\.\.\.", re.I)
@@ -398,6 +399,7 @@ def logged_tool(func):
                     LAST_CALL_SNAPSHOT = snap_before
                     CONSECUTIVE_DUP_BLOCKS = 0
                     LAST_CALL_SIG = ""
+                    FULL_READ_FILES.clear()
                     for _k in GATE_STATE:
                         GATE_STATE[_k] = False
                 if all(GATE_STATE.values()) and func.__name__ not in ("edit_file", "create_file"):
@@ -407,9 +409,10 @@ def logged_tool(func):
                     )
                 call_sig = json.dumps({"tool": func.__name__, "args": dict(bound.arguments)}, sort_keys=True, default=str)
                 seen_n = SEEN_CALL_COUNTS.get(call_sig, 0)
+                is_write_tool = func.__name__ in ("edit_file", "create_file")
                 is_read_file = func.__name__ == "read_file"
                 dup_limit = 5 if is_read_file else MAX_IDENTICAL_CALLS_PER_SNAPSHOT
-                if (is_read_file and call_sig == LAST_CALL_SIG) or seen_n >= dup_limit:
+                if (not is_write_tool) and ((is_read_file and call_sig == LAST_CALL_SIG) or seen_n >= dup_limit):
                     CONSECUTIVE_DUP_BLOCKS += 1
                     if CONSECUTIVE_DUP_BLOCKS >= 5:
                         raise PolicyError(
@@ -421,7 +424,7 @@ def logged_tool(func):
                         "Change your arguments, call edit_file (e.g. mode='replace_lines' or 'write_full'), or move on."
                     )
                 SEEN_CALL_COUNTS[call_sig] = seen_n + 1
-                if func.__name__ in ("edit_file", "create_file"):
+                if is_write_tool:
                     CONSECUTIVE_DUP_BLOCKS = 0
                 LAST_CALL_SIG = call_sig
                 result = func(*args, **kwargs)
@@ -432,6 +435,7 @@ def logged_tool(func):
                     LAST_CALL_SNAPSHOT = snap_after
                     CONSECUTIVE_DUP_BLOCKS = 0
                     LAST_CALL_SIG = ""
+                    FULL_READ_FILES.clear()
                     for _k in GATE_STATE:
                         GATE_STATE[_k] = False
         except EnvironmentBlocked as exc:
@@ -700,21 +704,30 @@ def read_file(
     max_lines: Annotated[int, Field(ge=1, le=1000, description="Maximum number of lines to return (default 250).")] = 250,
 ) -> dict[str, Any]:
     """Read a repository-relative file with hashline anchors ('line:hash| code', e.g. '42:a3| def foo():'). Do not re-read an unchanged file immediately; proceed to edit_file or run_pytest. Never use for session.md (use session_log instead)."""
-    if path.replace("\\", "/").lower().endswith("session.md"):
+    norm = path.replace("\\", "/")
+    if norm.lower().endswith("session.md"):
         raise PolicyError("session.md is not a repository file. Use session_log(action='read').")
     if start_line < 1 or not 1 <= max_lines <= 1000:
         raise PolicyError("Invalid line range")
+    if norm in FULL_READ_FILES:
+        return _result(
+            path=path,
+            note=f"ALREADY_IN_CONTEXT: Full file '{path}' was already returned on this unchanged workspace. Use the content already in your context and proceed with edit_file(mode='write_full') or run_pytest.",
+        )
     text, _ = _read(_path(path))
     lines = text.splitlines()
     selected = lines[start_line - 1 : start_line - 1 + max_lines]
     content = _format_hashlines(selected, start_line)
     if len(content) > 60000:
         raise PolicyError("Requested range is too large; use fewer lines.")
+    next_line = start_line + len(selected) if start_line + len(selected) <= len(lines) else None
+    if start_line == 1 and next_line is None:
+        FULL_READ_FILES.add(norm)
     return _result(
         path=path,
         total_lines=len(lines),
         content=content,
-        next_line=start_line + len(selected) if start_line + len(selected) <= len(lines) else None,
+        next_line=next_line,
     )
 
 
