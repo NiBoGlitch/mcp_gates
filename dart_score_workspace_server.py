@@ -851,11 +851,11 @@ def _updated_context(old: str, new: str, context_lines: int = 5) -> str:
 @mcp.tool
 @logged_tool
 def edit_file(
-    path: Annotated[str, Field(description="Writable file under src/dart_score_app/, e.g. 'src/dart_score_app/domain/checkout.py'.")],
-    mode: Annotated[Literal["write_full", "replace_lines"], Field(description="Prefer 'write_full' for files under 200 lines. Use 'replace_lines' only for targeted edits in large files.")],
-    new_text: Annotated[str, Field(description="Complete file content (for 'write_full') or replacement lines (for 'replace_lines'). Never use placeholders like '... existing code ...'.")],
-    start_anchor: Annotated[str, Field(description="Required for 'replace_lines' only: first line anchor copied from read_file/search_text, e.g. '33:a1'.")] = "",
-    end_anchor: Annotated[str, Field(description="Required for 'replace_lines' only: last inclusive line anchor, e.g. '48:f2'.")] = "",
+    path: Annotated[str, Field(description="Writable file under src/dart_score_app/, e.g. 'src/dart_score_app/domain/checkout.py'")],
+    mode: Annotated[Literal["write_full", "replace_lines"], Field(description="Prefer 'write_full' for files under 200 lines. Use 'replace_lines' only for targeted edits in large files")],
+    new_text: Annotated[str, Field(description="Complete file content (for 'write_full') or replacement lines (for 'replace_lines'). Never use placeholders like '... existing code ...'")],
+    start_anchor: Annotated[str, Field(description="Required for 'replace_lines' only: first line anchor copied from read_file/search_text, e.g. '33:a1'")] = "",
+    end_anchor: Annotated[str, Field(description="Required for 'replace_lines' only: last inclusive line anchor, e.g. '48:f2'")] = "",
 ) -> dict[str, Any]:
     """Edit an existing file under src/dart_score_app/. Prefer mode='write_full' for files under 200 lines to avoid syntax/indentation mismatches; use mode='replace_lines' with start_anchor and end_anchor only for large files. Python files are syntax-checked before saving and return updated_snippet plus immediate ruff lint_warnings. After a successful edit, run tests instead of re-reading the file."""
     p = _path(path, True)
