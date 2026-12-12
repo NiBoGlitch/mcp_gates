@@ -879,7 +879,7 @@ def edit_file(
         if replacement and not replacement.endswith("\n") and end_line < total:
             replacement += "\n"
         new = "".join(lines[: start_line - 1]) + replacement + "".join(lines[end_line:]) if total else replacement
-    if new == old:
+    if new == old or new.replace("\r\n", "\n").rstrip("\n") == old.replace("\r\n", "\n").rstrip("\n"):
         raise PolicyError("NO_OP_EDIT: edit produced no changes. Provide different new_text or move on.")
     if p.suffix in {".py", ".pyi"}:
         try:
