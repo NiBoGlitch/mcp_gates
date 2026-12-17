@@ -328,7 +328,11 @@ def _compact_base(tool: str, full: dict[str, Any]) -> dict[str, Any]:
 def _compact(tool: str, full: dict[str, Any]) -> dict[str, Any]:
     r = _compact_base(tool, full)
     if tool == "run_task_acceptance":
-        LAST_ACCEPTANCE.update(snapshot=_snapshot(), status=full.get("status"))
+        LAST_ACCEPTANCE.update(
+            snapshot=_snapshot(),
+            status=full.get("status"),
+            include_regression=bool(full.get("include_regression", True)),
+        )
     if tool in ("run_quality_gates", "check_workspace_changes", "run_task_acceptance", "run_pytest"):
         missing = _missing_test_modules()
         if missing:
@@ -1006,16 +1010,20 @@ def get_task_tests() -> dict[str, Any]:
         acceptance=by_file,
         acceptance_count=len(entry["acceptance"]),
         regression_count=len(entry["regression"]),
-        note="Run with run_task_acceptance; add include_regression=true for earlier accepted tests.",
+        note="Run with run_task_acceptance (includes earlier accepted regression tests by default).",
     )
 
 
 @mcp.tool
 @logged_tool
-def run_task_acceptance(include_regression: bool = False) -> dict[str, Any]:
-    """Run all acceptance tests for the active task (also checks imports and missing modules). Set include_regression=True for final verification. Returns compact failure summaries."""
+def run_task_acceptance(include_regression: bool = True) -> dict[str, Any]:
+    """Run all acceptance tests for the active task plus earlier accepted regression tests by default (also checks imports and missing modules). Set include_regression=False to run only the current task targets. Returns compact failure summaries."""
     task, entry = _active_task()
-    if not include_regression and LAST_ACCEPTANCE["status"] == "passed" and LAST_ACCEPTANCE["snapshot"] == _snapshot():
+    if (
+        LAST_ACCEPTANCE["status"] == "passed"
+        and LAST_ACCEPTANCE["snapshot"] == _snapshot()
+        and (not include_regression or LAST_ACCEPTANCE.get("include_regression"))
+    ):
         return _result(
             "passed",
             task=task,
@@ -1027,6 +1035,7 @@ def run_task_acceptance(include_regression: bool = False) -> dict[str, Any]:
         targets += [t for t in entry["regression"] if t not in targets]
     result = _pytest(targets)
     result["task"] = task
+    result["include_regression"] = include_regression
     result["targets_run"] = targets if len(targets) <= 10 else f"{len(targets)} targets"
     return result
 
