@@ -1,4 +1,4 @@
 {
-  "schema_write_allowed": true,
-  "task": "task-03"
+  "schema_write_allowed": false,
+  "task": "task-04"
 }
